@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/fhavrlent/wherehouse/internal/store"
@@ -189,6 +190,16 @@ func TestRestoreRefusesWhatIsNotABackup(t *testing.T) {
 	before := households(t, h, c)
 	restoreBackup(t, h, c, []byte("not a zip"), 400)
 
+	// Nor one with more in it than could be held in memory.
+	var big bytes.Buffer
+	bw := zip.NewWriter(&big)
+	f, _ := bw.Create("wherehouse.json")
+	io.WriteString(f, `{"format":1,"household":{"name":"Big"},"things":[`+strings.Repeat("{},", maxBackupEntries)+`{}]}`)
+	bw.Close()
+	if rec := restoreBackup(t, h, c, big.Bytes(), 400); !strings.Contains(rec.Body.String(), "too large") {
+		t.Errorf("refusal = %s", rec.Body)
+	}
+
 	// A backup that breaks halfway leaves nothing behind.
 	data := fullHousehold(t, h, c)
 	zr, _ := zip.NewReader(bytes.NewReader(data), int64(len(data)))
@@ -211,6 +222,64 @@ func TestRestoreRefusesWhatIsNotABackup(t *testing.T) {
 	after := households(t, h, c)
 	if len(after.Households) != len(before.Households) || after.Current != before.Current {
 		t.Errorf("households after a failed restore = %+v", after)
+	}
+}
+
+func TestRestoreLimitsWhatASmallArchiveUnpacksTo(t *testing.T) {
+	h, c := newTestServer(t)
+	data := fullHousehold(t, h, c)
+	before := households(t, h, c)
+	b, files := readBackup(t, data)
+	// Every photo is one file that compresses to almost nothing, listed
+	// over and over.
+	for i := range b.Things {
+		if len(b.Things[i].Photos) > 0 {
+			first := b.Things[i].Photos[0]
+			for range 20 {
+				b.Things[i].Photos = append(b.Things[i].Photos, first)
+			}
+		}
+	}
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, body := range files {
+		if strings.HasPrefix(name, "photos/") {
+			body = append(pngBytes(t), make([]byte, 1<<20)...)
+		}
+		w, _ := zw.Create(name)
+		w.Write(body)
+	}
+	w, _ := zw.Create("wherehouse.json")
+	json.NewEncoder(w).Encode(b)
+	zw.Close()
+
+	defer func(slack int64) { unpackSlack = slack }(unpackSlack)
+	unpackSlack = 2 << 20
+	rec := restoreBackup(t, h, c, buf.Bytes(), 400)
+	if !strings.Contains(rec.Body.String(), "too large") {
+		t.Errorf("refusal = %s", rec.Body)
+	}
+	if after := households(t, h, c); len(after.Households) != len(before.Households) {
+		t.Errorf("households after a refused restore = %+v", after)
+	}
+	// The export it came from still restores.
+	restoreBackup(t, h, c, data, 201)
+}
+
+func TestCheckEntries(t *testing.T) {
+	for in, ok := range map[string]bool{
+		`{"a":{},"b":[1]}`:      true, // two objects and an item
+		`{"a":"x","b":2,"c":3}`: true, // members aren't counted
+		`{"a":[{},{},{}]}`:      false,
+		`{"a":[null,null,1]}`:   false,
+		`[[[[]]]]`:              true,
+		`[[[[[]]]]]`:            false,
+		`{"a":[`:                false,
+		``:                      false,
+	} {
+		if err := checkEntries(strings.NewReader(in), 3); (err == nil) != ok {
+			t.Errorf("checkEntries(%q) = %v", in, err)
+		}
 	}
 }
 

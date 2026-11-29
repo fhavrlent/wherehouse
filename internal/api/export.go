@@ -101,7 +101,7 @@ func (s *Server) exportCSV(w http.ResponseWriter, r *http.Request) {
 		"purchase_date", "purchase_price", "currency", "purchase_from", "warranty_until", "lifetime_warranty", "warranty_details",
 		"insured", "sold_date", "sold_price", "sold_to", "sold_notes", "tags", "label", "archived"}
 	for _, f := range fields {
-		header = append(header, f.Name)
+		header = append(header, text(f.Name))
 	}
 	cw.Write(header)
 	for _, t := range things {

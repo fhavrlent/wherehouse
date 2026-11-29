@@ -152,6 +152,14 @@ func (s *Store) DeleteUserTokens(ctx context.Context, userID int64) error {
 	return err
 }
 
+// DeleteIdentityTokens is DeleteUserTokens for whoever signs in as subject
+// at issuer, if they have been here before.
+func (s *Store) DeleteIdentityTokens(ctx context.Context, issuer, subject string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM api_tokens WHERE user_id IN (SELECT id FROM users WHERE issuer = ? AND subject = ?)`,
+		issuer, subject)
+	return err
+}
+
 // TokenAuth is which token a request was made with, and its household.
 // App says it was made by connecting an app, not by hand.
 type TokenAuth struct {
