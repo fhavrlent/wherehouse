@@ -28,6 +28,18 @@ const maxBackupBytes = 8 << 30
 // any real household, but a small archive can't make it fill the memory.
 const maxBackupJSON = 256 << 20
 
+// maxBackupEntries is the most objects and list items wherehouse.json may
+// hold. Decoded, an empty one takes hundreds of times its three bytes, so
+// the size alone doesn't limit the memory.
+const maxBackupEntries = 1 << 20
+
+// The files of a backup may take this many times its own size and this much
+// more. Exports store them uncompressed; the room is for backups zipped again
+// by hand.
+const unpackRatio = 4
+
+var unpackSlack int64 = 100 << 20 // a variable for tests
+
 // restoreResult says what a restore brought back.
 type restoreResult struct {
 	HouseholdID int64  `json:"householdId"`
@@ -63,7 +75,7 @@ func (s *Server) restoreZip(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Minute)
 	defer cancel()
-	res, err := s.restore(ctx, userID(r), zr)
+	res, err := s.restore(ctx, userID(r), zr, n)
 	if err != nil {
 		fail(w, err)
 		return
@@ -83,26 +95,21 @@ type restorer struct {
 	uid, hh int64
 	zr      *zip.Reader
 	b       backup
-	// saved are the files written so far, removed if the restore fails, and
-	// unpacked how many bytes they took.
-	saved    []string
-	unpacked int64
+	// saved are the files written so far, removed if the restore fails,
+	// unpacked how many bytes they took and maxUnpacked how many they may.
+	saved                 []string
+	unpacked, maxUnpacked int64
 	// Old IDs to new ones.
 	kinds, fields, icons, things map[int64]int64
 	res                          restoreResult
 }
 
-func (s *Server) restore(ctx context.Context, uid int64, zr *zip.Reader) (*restoreResult, error) {
-	rs := &restorer{s: s, uid: uid, zr: zr, kinds: map[int64]int64{}, fields: map[int64]int64{},
-		icons: map[int64]int64{}, things: map[int64]int64{}}
-	f, err := rs.open("wherehouse.json")
-	if err != nil {
-		return nil, badBackup()
-	}
-	err = json.NewDecoder(io.LimitReader(f, maxBackupJSON)).Decode(&rs.b)
-	f.Close()
-	if err != nil || rs.b.Format != 1 || rs.b.Household == nil {
-		return nil, badBackup()
+// restore makes a household from the backup zr, an archive of size bytes.
+func (s *Server) restore(ctx context.Context, uid int64, zr *zip.Reader, size int64) (*restoreResult, error) {
+	rs := &restorer{s: s, uid: uid, zr: zr, maxUnpacked: min(maxBackupBytes, unpackRatio*size+unpackSlack),
+		kinds: map[int64]int64{}, fields: map[int64]int64{}, icons: map[int64]int64{}, things: map[int64]int64{}}
+	if err := rs.readJSON(); err != nil {
+		return nil, err
 	}
 	hh, err := s.store.CreateHousehold(ctx, uid, rs.b.Household.Name, rs.b.Household.Currency)
 	if err != nil {
@@ -135,6 +142,56 @@ func (rs *restorer) open(name string) (io.ReadCloser, error) {
 	return nil, fmt.Errorf("%s isn't in the backup", name)
 }
 
+// readJSON decodes wherehouse.json, after making sure it doesn't hold so
+// much that decoding it would fill the memory.
+func (rs *restorer) readJSON() error {
+	read := func(use func(io.Reader) error) error {
+		f, err := rs.open("wherehouse.json")
+		if err != nil {
+			return badBackup()
+		}
+		defer f.Close()
+		return use(io.LimitReader(f, maxBackupJSON))
+	}
+	if err := read(func(r io.Reader) error { return checkEntries(r, maxBackupEntries) }); err != nil {
+		return err
+	}
+	return read(func(r io.Reader) error {
+		if err := json.NewDecoder(r).Decode(&rs.b); err != nil || rs.b.Format != 1 || rs.b.Household == nil {
+			return badBackup()
+		}
+		return nil
+	})
+}
+
+// checkEntries reads one JSON value piece by piece, refusing it when it has
+// more than limit objects and list items.
+func checkEntries(r io.Reader, limit int) error {
+	dec := json.NewDecoder(r)
+	var lists []bool // for each open object or list, whether it is a list
+	for n := 0; ; {
+		tok, err := dec.Token()
+		if err != nil {
+			return badBackup()
+		}
+		if tok == json.Delim('}') || tok == json.Delim(']') {
+			lists = lists[:len(lists)-1]
+		} else {
+			if tok == json.Delim('{') || len(lists) > 0 && lists[len(lists)-1] {
+				if n++; n > limit {
+					return i18n.NewError("server.backupTooLarge", nil)
+				}
+			}
+			if tok == json.Delim('{') || tok == json.Delim('[') {
+				lists = append(lists, tok == json.Delim('['))
+			}
+		}
+		if len(lists) == 0 {
+			return nil
+		}
+	}
+}
+
 // saveFile copies a file out of the archive into the data folder.
 func (rs *restorer) saveFile(path string) (name string, size int64, mimeType string, err error) {
 	src, err := rs.open(path)
@@ -143,8 +200,8 @@ func (rs *restorer) saveFile(path string) (name string, size int64, mimeType str
 	}
 	defer src.Close()
 	// One file may not be larger than an upload, and all of them together
-	// not larger than a backup: a small archive can't fill the disk.
-	limit := min(rs.s.cfg.MaxUploadMB<<20, maxBackupBytes-rs.unpacked)
+	// not much larger than the archive: a small one can't fill the disk.
+	limit := min(rs.s.cfg.MaxUploadMB<<20, rs.maxUnpacked-rs.unpacked)
 	head := make([]byte, 512)
 	n, _ := io.ReadFull(src, head)
 	mimeType = detectType(head[:n], path)
@@ -156,7 +213,7 @@ func (rs *restorer) saveFile(path string) (name string, size int64, mimeType str
 	rs.saved = append(rs.saved, name)
 	rs.unpacked += size
 	if size > limit {
-		if rs.unpacked > maxBackupBytes {
+		if rs.unpacked > rs.maxUnpacked {
 			return "", 0, "", i18n.NewError("server.backupTooLarge", nil)
 		}
 		return "", 0, "", i18n.NewError("server.backupFileTooLarge", i18n.Args{"mb": rs.s.cfg.MaxUploadMB})

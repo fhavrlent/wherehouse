@@ -270,10 +270,17 @@ func (a *Auth) Callback(w http.ResponseWriter, r *http.Request) {
 		a.failLogin(w, r, "claims", "")
 		return
 	}
-	a.mergeUserInfo(ctx, p, tok, claims)
+	fetched := a.mergeUserInfo(ctx, p, tok, claims)
 
 	allowed, isAdmin := a.access(claims)
 	if !allowed {
+		// Someone who lost access loses their API tokens too. Not when the
+		// groups may only be missing because userinfo couldn't be read.
+		if _, ok := claims[a.cfg.OIDC.GroupsClaim]; ok || fetched {
+			if err := a.store.DeleteIdentityTokens(ctx, idt.Issuer, idt.Subject); err != nil {
+				slog.Error("delete tokens of a refused user", "err", err)
+			}
+		}
 		a.failLogin(w, r, "notAllowed", "")
 		return
 	}
@@ -437,21 +444,23 @@ func unauthorized(w http.ResponseWriter) {
 }
 
 // mergeUserInfo adds userinfo claims missing from the ID token; some
-// providers only put profile and group claims there.
-func (a *Auth) mergeUserInfo(ctx context.Context, p *oidc.Provider, tok *oauth2.Token, claims map[string]any) {
+// providers only put profile and group claims there. It reports whether
+// userinfo could be read.
+func (a *Auth) mergeUserInfo(ctx context.Context, p *oidc.Provider, tok *oauth2.Token, claims map[string]any) bool {
 	ui, err := p.UserInfo(ctx, oauth2.StaticTokenSource(tok))
 	if err != nil {
-		return
+		return false
 	}
 	extra := map[string]any{}
 	if ui.Claims(&extra) != nil {
-		return
+		return false
 	}
 	for k, v := range extra {
 		if _, ok := claims[k]; !ok {
 			claims[k] = v
 		}
 	}
+	return true
 }
 
 // access applies the group rules to a user's claims: whether they may sign in

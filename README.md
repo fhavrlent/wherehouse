@@ -69,7 +69,7 @@ OIDC_PROVIDER_NAME=Pocket ID
 - `OIDC_ALLOWED_GROUPS`: only members of these groups can sign in. Not needed if your provider already restricts the client to certain groups (Pocket ID does).
 - `OIDC_ADMIN_GROUPS`: members of these groups are admins. If unset, the first user to sign in is the admin.
 
-Group membership is re-checked every hour with a refresh token, so someone removed from the group is signed out within an hour, and their API tokens stop working. The check runs while they have a session here: API tokens of someone who never signs in again keep working until they are deleted, or the person is removed from the household.
+Group membership is re-checked every hour with a refresh token, so someone removed from the group is signed out within an hour. Their API tokens are deleted when that check, or a later sign-in, finds they are no longer in an allowed group. Otherwise the tokens keep working: when the provider refuses the refresh token (a disabled or deleted account, for example), or the person has no session here and doesn't try to sign in. To be sure, remove the person from their households.
 
 The profile picture from the identity provider is downloaded only from public addresses or the provider's own host.
 

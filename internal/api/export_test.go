@@ -19,6 +19,7 @@ func TestExport(t *testing.T) {
 	upload(t, h, c, fmt.Sprintf("/api/things/%d/photos", drill.ID), map[string][]byte{"a.png": pngBytes(t)})
 	upload(t, h, c, fmt.Sprintf("/api/things/%d/attachments", drill.ID), map[string][]byte{"manual.pdf": []byte("%PDF-1.4")})
 	add(t, h, c, `{"name":"Gone","soldDate":"2026-01-01"}`)
+	mustCall(t, h, c, "POST", "/api/fields", `{"name":"=1+1","type":"text"}`, 201)
 	add(t, h, c, `{"name":"=HYPERLINK(\"http://x\")","notes":"-5 cm"}`)
 
 	rec := mustCall(t, h, c, "GET", "/api/export.csv", "", 200)
@@ -27,7 +28,7 @@ func TestExport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 5 || rows[0][len(rows[0])-1] != "Voltage" {
+	if len(rows) != 5 || rows[0][len(rows[0])-2] != "Voltage" || rows[0][len(rows[0])-1] != "'=1+1" {
 		t.Fatalf("csv = %v", rows)
 	}
 	var drillRow []string
@@ -45,7 +46,7 @@ func TestExport(t *testing.T) {
 	if formula == nil || formula[3] != `'=HYPERLINK("http://x")` || formula[10] != "'-5 cm" {
 		t.Errorf("formula row = %v", formula)
 	}
-	if drillRow == nil || drillRow[2] != "Box" || drillRow[12] != "99.5" || drillRow[len(drillRow)-1] != "18 V" {
+	if drillRow == nil || drillRow[2] != "Box" || drillRow[12] != "99.5" || drillRow[len(drillRow)-2] != "18 V" {
 		t.Errorf("drill row = %v", drillRow)
 	}
 
